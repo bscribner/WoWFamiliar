@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: Familiar
+## Notes: Records each character's level, location, gear, quests and skills for tools outside the game. Reads only; never acts.
+## Author: bscribner
+## Version: 1
+## SavedVariables: FamiliarDB
+
+Familiar.lua
