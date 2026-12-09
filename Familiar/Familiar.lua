@@ -154,13 +154,14 @@ local function bags()
     return out
 end
 
--- Points spent in each talent tree, in the game's tab order.
-local function talents()
+-- Points spent in each talent tree, in the game's order. Clients differ.
+-- The older ones have a function per tab.
+local function tabTalents()
     local out = {}
     for tab = 1, (GetNumTalentTabs() or 0) do
-        local a, b, c, d = GetTalentTabInfo(tab)
-        -- Older clients answer name, icon, points; newer ones id, name,
-        -- description, icon, points.
+        local a, b, c = GetTalentTabInfo(tab)
+        -- Some answer name, icon, points; others id, name, description,
+        -- icon, points.
         local name, points = a, c
         if type(a) == "number" then
             name, points = b, select(5, GetTalentTabInfo(tab))
@@ -168,6 +169,51 @@ local function talents()
         out[#out + 1] = { name = name, points = tonumber(points) or 0 }
     end
     return out
+end
+
+-- WoW: Forever keeps talents as one tree of nodes, each belonging to a named
+-- group (the three trees the talent window shows).
+local function traitTalents()
+    local configID = C_ClassTalents and C_ClassTalents.GetActiveConfigID
+        and C_ClassTalents.GetActiveConfigID()
+    local spec = C_SpecializationInfo
+    if not configID and spec and spec.GetActiveSpecGroup and spec.GetCombatConfigIDForSpecGroup then
+        configID = spec.GetCombatConfigIDForSpecGroup(spec.GetActiveSpecGroup())
+    end
+    if not configID then return {} end      -- no talents yet
+    local config = C_Traits.GetConfigInfo(configID)
+    local treeID = config and config.treeIDs and config.treeIDs[1]
+    if not treeID then return {} end
+    local trees, byGroup = {}, {}
+    for i, shown in ipairs(C_Traits.GetGroupDisplayInfoByTreeID(treeID) or {}) do
+        local tree = { name = shown.displayName or "", points = 0, order = shown.orderIndex or i }
+        trees[#trees + 1] = tree
+        byGroup[shown.groupID] = tree
+    end
+    for _, nodeID in ipairs(C_Traits.GetTreeNodes(treeID) or {}) do
+        local node = C_Traits.GetNodeInfo(configID, nodeID) or {}
+        local rank = tonumber(node.ranksPurchased) or 0
+        if rank <= 0 then rank = tonumber(node.activeRank) or 0 end
+        for _, groupID in ipairs(node.groupIDs or {}) do
+            if byGroup[groupID] then
+                byGroup[groupID].points = byGroup[groupID].points + rank
+                break
+            end
+        end
+    end
+    table.sort(trees, function(x, y) return x.order < y.order end)
+    local out = {}
+    for _, tree in ipairs(trees) do out[#out + 1] = { name = tree.name, points = tree.points } end
+    return out
+end
+
+local function talents()
+    if GetNumTalentTabs and GetTalentTabInfo then return tabTalents() end
+    if C_Traits and C_Traits.GetConfigInfo and C_Traits.GetTreeNodes and C_Traits.GetNodeInfo
+        and C_Traits.GetGroupDisplayInfoByTreeID then
+        return traitTalents()
+    end
+    error("this client has no talent functions the addon knows")
 end
 
 -- WoW: Forever has no realms: a character is "First Surname" on a ruleset
@@ -279,9 +325,140 @@ frame:SetScript("OnEvent", function(_, event)
     end
 end)
 
+-- Export: the character you are on as one line of text, to copy out of the
+-- game and paste into the Familiar page. "FAM1:" and then base64 of JSON.
+-- Nothing is sent anywhere: the text sits in a box until you copy it.
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function base64(text)
+    local out = {}
+    for i = 1, #text, 3 do
+        local a, b, c = text:byte(i, i + 2)
+        local n = a * 65536 + (b or 0) * 256 + (c or 0)
+        local c1 = math.floor(n / 262144)
+        local c2 = math.floor(n / 4096) % 64
+        local c3 = math.floor(n / 64) % 64
+        local c4 = n % 64
+        out[#out + 1] = B64:sub(c1 + 1, c1 + 1) .. B64:sub(c2 + 1, c2 + 1)
+            .. (b and B64:sub(c3 + 1, c3 + 1) or "=")
+            .. (c and B64:sub(c4 + 1, c4 + 1) or "=")
+    end
+    return table.concat(out)
+end
+
+local function jsonString(text)
+    return '"' .. text:gsub('[%c"\\]', function(ch)
+        if ch == '"' then return '\\"' end
+        if ch == "\\" then return "\\\\" end
+        return ("\\u%04x"):format(ch:byte())
+    end) .. '"'
+end
+
+-- A table with entries 1..n is a list; any other table is an object. An
+-- empty table is written as a list, which is what every empty one here is.
+local function json(value, out, depth)
+    local kind = type(value)
+    if kind == "string" then
+        out[#out + 1] = jsonString(value)
+    elseif kind == "number" then
+        if value ~= value or value == math.huge or value == -math.huge then
+            out[#out + 1] = "null"
+        elseif value == math.floor(value) and math.abs(value) < 1e15 then
+            out[#out + 1] = ("%d"):format(value)
+        else
+            out[#out + 1] = ("%.14g"):format(value)
+        end
+    elseif kind == "boolean" then
+        out[#out + 1] = value and "true" or "false"
+    elseif kind == "table" and depth < 8 then
+        if #value > 0 or next(value) == nil then
+            out[#out + 1] = "["
+            for i = 1, #value do
+                if i > 1 then out[#out + 1] = "," end
+                json(value[i], out, depth + 1)
+            end
+            out[#out + 1] = "]"
+        else
+            local keys = {}
+            for key in pairs(value) do
+                if type(key) == "string" then keys[#keys + 1] = key end
+            end
+            table.sort(keys)
+            out[#out + 1] = "{"
+            for i, key in ipairs(keys) do
+                if i > 1 then out[#out + 1] = "," end
+                out[#out + 1] = jsonString(key) .. ":"
+                json(value[key], out, depth + 1)
+            end
+            out[#out + 1] = "}"
+        end
+    else
+        out[#out + 1] = "null"
+    end
+end
+
+local function exportString(record)
+    local out = {}
+    json({ schema = SCHEMA, character = record }, out, 0)
+    return "FAM1:" .. base64(table.concat(out))
+end
+
+local window
+local function showExport(text)
+    if not window then
+        local f = CreateFrame("Frame", "FamiliarExportFrame", UIParent, "BasicFrameTemplateWithInset")
+        f:SetSize(540, 240)
+        f:SetPoint("CENTER")
+        f:SetFrameStrata("DIALOG")
+        f:EnableMouse(true)
+        local title = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        title:SetPoint("TOP", 0, -5)
+        title:SetText("Familiar: press Ctrl+C, then paste into the Familiar page")
+        local scroll = CreateFrame("ScrollFrame", "FamiliarExportScroll", f, "UIPanelScrollFrameTemplate")
+        scroll:SetPoint("TOPLEFT", 12, -32)
+        scroll:SetPoint("BOTTOMRIGHT", -32, 12)
+        local box = CreateFrame("EditBox", nil, scroll)
+        box:SetMultiLine(true)
+        box:SetFontObject(ChatFontNormal)
+        box:SetWidth(480)
+        box:SetAutoFocus(false)
+        box:SetScript("OnEscapePressed", function() f:Hide() end)
+        -- The text is for copying: typing over it puts it back.
+        box:SetScript("OnTextChanged", function(self, typed)
+            if typed then
+                self:SetText(f.text)
+                self:HighlightText()
+            end
+        end)
+        scroll:SetScrollChild(box)
+        f.box = box
+        -- Escape closes it, like the game's own windows.
+        if UISpecialFrames then table.insert(UISpecialFrames, "FamiliarExportFrame") end
+        window = f
+    end
+    window.text = text
+    window.box:SetText(text)
+    window:Show()
+    window.box:SetFocus()
+    window.box:HighlightText()
+end
+
 SLASH_FAMILIAR1 = "/familiar"
-SlashCmdList["FAMILIAR"] = function()
+SlashCmdList["FAMILIAR"] = function(message)
     snapshot()
+    if (message or ""):lower():match("^%s*export") then
+        local ok, name, realm = pcall(identity)
+        local record = ok and name and FamiliarDB and FamiliarDB.characters
+            and FamiliarDB.characters[name .. "-" .. tostring(realm)]
+        if not record then
+            print("Familiar: nothing recorded for this character yet.")
+            return
+        end
+        local text = exportString(record)
+        local shown, err = pcall(showExport, text)
+        if not shown then print("Familiar: could not open the export window: " .. tostring(err)) end
+        return
+    end
     local n, me = 0, nil
     for key, c in pairs(FamiliarDB.characters) do
         n = n + 1
@@ -299,5 +476,5 @@ SlashCmdList["FAMILIAR"] = function()
             for key, err in pairs(me.errors) do print("  could not read " .. key .. ": " .. err) end
         end
     end
-    print("  Saved to disk on logout or /reload.")
+    print("  Saved to disk on logout or /reload. /familiar export shows this character as text to copy.")
 end
